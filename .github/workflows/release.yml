@@ -1,0 +1,88 @@
+# Builds fe16.exe and fe16c.exe and publishes them as a GitHub release.
+#
+# Release: bump `version` in Cargo.toml, commit, then
+#   git tag v0.2.0 && git push origin v0.2.0
+# Or run it from the Actions tab with an existing tag.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) {
+            Write-Error "Tag $env:TAG doesn't match Cargo.toml version $version."
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Collect files and checksums
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/fe16.exe, target/release/fe16c.exe dist/
+          Get-ChildItem dist/*.exe | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name
+          } | Set-Content dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Publish the release
+        run: |
+          $files = "dist/fe16.exe", "dist/fe16c.exe", "dist/SHA256SUMS.txt"
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # The release exists (e.g. made by hand): replace its files.
+            gh release upload $env:TAG @files --clobber
+          } else {
+            $version = $env:TAG.TrimStart("v")
+            $sums = Get-Content dist/SHA256SUMS.txt -Raw
+            $notes = @"
+          - **fe16.exe**: the window version.
+          - **fe16c.exe**: the console version, for Windows Terminal and other terminals.
+
+          Both are single executables with no runtime dependencies (Windows 10 or later, x64).
+
+          ## SHA-256
+
+          ``````
+          $sums``````
+          "@
+            gh release create $env:TAG @files --verify-tag --title "Fe16 $version" --notes $notes --generate-notes
+          }

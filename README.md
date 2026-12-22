@@ -25,6 +25,17 @@ cargo run                  # the window version
 cargo run --bin fe16c -- FILE   # the console version
 ```
 
+## Release
+
+Pushing a tag `vX.Y.Z` runs the [Release workflow](.github/workflows/release.yml): it tests, builds both
+executables on Windows and publishes them with their SHA-256 checksums as a GitHub release. The tag must
+match `version` in `Cargo.toml`.
+
+```
+git tag v0.2.0
+git push origin v0.2.0
+```
+
 ## Keyboard
 
 | Keys | Action |
