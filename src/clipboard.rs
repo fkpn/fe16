@@ -67,17 +67,33 @@ pub fn get(owner: HWND) -> Option<Clip> {
                 Some(Clip::Bytes(v.get(8..8 + n)?.to_vec()))
             })
         } else if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
-            read(CF_UNICODETEXT.0 as u32).map(|v| {
-                let units: Vec<u16> = v.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-                let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-                Clip::Text(String::from_utf16_lossy(&units[..end]))
-            })
+            read(CF_UNICODETEXT.0 as u32).map(|v| Clip::Text(utf16_text(&v)))
         } else {
             None
         };
         let _ = CloseClipboard();
         result
     }
+}
+
+/// Only the Unicode text on the clipboard.
+pub fn get_text(owner: HWND) -> Option<String> {
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let text = if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+            read(CF_UNICODETEXT.0 as u32).map(|v| utf16_text(&v))
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn utf16_text(v: &[u8]) -> String {
+    let units: Vec<u16> = v.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
 }
 
 unsafe fn read(format: u32) -> Option<Vec<u8>> {

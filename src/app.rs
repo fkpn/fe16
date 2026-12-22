@@ -6,16 +6,14 @@ use crate::doc::Document;
 use crate::encoding::TextEncoding;
 use crate::filedlg;
 use crate::ids::*;
-use crate::search::{self, Pattern};
+use crate::search::{self, Running};
+pub use crate::search::SearchSpec;
 use crate::settings::{Settings, ThemeMode, WindowPos, DEFAULT_FONT_SIZE};
 use crate::theme;
 use crate::util::*;
-use crate::view::{HexView, Pane, WM_VIEW_CHANGED};
+use crate::view::{HexView, WM_VIEW_CHANGED};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread::JoinHandle;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -37,18 +35,6 @@ thread_local! {
     static FIND_DLG: Cell<isize> = const { Cell::new(0) };
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct SearchSpec {
-    pub text: String,
-    pub hex: bool,
-    pub match_case: bool,
-}
-
-struct RunningSearch {
-    cancel: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
-}
-
 pub struct App {
     hwnd: HWND,
     view: *mut HexView,
@@ -61,7 +47,7 @@ pub struct App {
     title: String,
     find_dlg: HWND,
     last_search: Option<SearchSpec>,
-    search: Option<RunningSearch>,
+    search: Option<Running>,
     search_gen: usize,
     goto_hex: bool,
 }
@@ -419,17 +405,7 @@ impl App {
     fn status_texts(&mut self) -> (String, String) {
         let msg = if self.status_msg.is_empty() { String::new() } else { format!("{}    ", self.status_msg) };
         let v = self.view();
-        let caret = v.caret();
-        let (s, e) = v.selection();
-        let len = v.doc.len();
-        let mut left = format!("Offset: 0x{caret:X} ({})", thousands(caret));
-        if let Some(b) = v.doc.byte_at(caret) {
-            left += &format!("    Value: 0x{b:02X} ({b})");
-        }
-        if e > s {
-            left += &format!("    Selection: {} bytes (0x{s:X}\u{2013}0x{:X})", thousands(e - s), e - 1);
-        }
-        left += &format!("    Size: {} bytes", thousands(len));
+        let left = v.ed.status_text();
         let right = format!("{msg}{}    {}", v.codec().enc.short_name(), if v.insert_mode() { "INS" } else { "OVR" });
         (left, right)
     }
@@ -474,8 +450,8 @@ impl App {
 
     fn update_title(&mut self) {
         let v = self.view();
-        let dirty = if v.doc.is_dirty() { "*" } else { "" };
-        let title = format!("{}{} - Fe16", v.doc.display_name(), dirty);
+        let dirty = if v.ed.doc.is_dirty() { "*" } else { "" };
+        let title = format!("{}{} - Fe16", v.ed.doc.display_name(), dirty);
         if title != self.title {
             unsafe {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title.as_str()));
@@ -535,9 +511,9 @@ impl App {
         }
         let v = self.view();
         let has_sel = v.has_selection();
-        let can_undo = v.doc.can_undo();
-        let can_redo = v.doc.can_redo();
-        let can_delete = has_sel || v.caret() < v.doc.len();
+        let can_undo = v.ed.doc.can_undo();
+        let can_redo = v.ed.doc.can_redo();
+        let can_delete = has_sel || v.caret() < v.ed.doc.len();
         let insert = v.insert_mode();
         let s = self.settings.clone();
         let enable = |id: u16, on: bool| unsafe {
@@ -664,7 +640,7 @@ impl App {
                 _ => self.show_find(),
             },
             ID_EDIT_GOTO => {
-                let (len, caret) = (self.view().doc.len(), self.view().caret());
+                let (len, caret) = (self.view().ed.doc.len(), self.view().caret());
                 let mut hex = self.goto_hex;
                 if let Some(pos) = dialogs::goto::show(self.hwnd, len, caret, &mut hex) {
                     self.view().goto(pos);
@@ -766,14 +742,14 @@ impl App {
 
     /// Saves to the current file (or asks for a name). Returns true on success.
     fn save(&mut self) -> bool {
-        match self.view().doc.path().map(Path::to_path_buf) {
+        match self.view().ed.doc.path().map(Path::to_path_buf) {
             Some(p) => self.save_to(&p),
             None => self.save_as(),
         }
     }
 
     fn save_as(&mut self) -> bool {
-        let current = self.view().doc.path().map(Path::to_path_buf);
+        let current = self.view().ed.doc.path().map(Path::to_path_buf);
         match filedlg::save_file(self.hwnd, current.as_deref()) {
             Some(p) => self.save_to(&p),
             None => false,
@@ -786,7 +762,7 @@ impl App {
         unsafe {
             SetCursor(LoadCursorW(None, IDC_WAIT).ok());
         }
-        let result = self.view().doc.save_as(path);
+        let result = self.view().ed.doc.save_as(path);
         self.view().refresh();
         match result {
             Ok(()) => {
@@ -803,10 +779,10 @@ impl App {
 
     /// Asks whether to save unsaved changes. Returns false if the user cancelled.
     fn confirm_discard(&mut self) -> bool {
-        if self.view.is_null() || !self.view().doc.is_dirty() {
+        if self.view.is_null() || !self.view().ed.doc.is_dirty() {
             return true;
         }
-        let name = self.view().doc.display_name();
+        let name = self.view().ed.doc.display_name();
         let r = msg_box(self.hwnd, &format!("Do you want to save changes to {name}?"), MB_YESNOCANCEL | MB_ICONWARNING);
         if r == IDYES {
             self.save()
@@ -878,21 +854,7 @@ impl App {
     fn show_find(&mut self) {
         let mut spec = self.last_search.clone().unwrap_or_default();
         // Search for the current selection if it is short.
-        let v = self.view();
-        let (s, e) = v.selection();
-        if e > s && e - s <= 64 {
-            let bytes = v.doc.read_vec(s, e - s);
-            match v.pane() {
-                Pane::Hex => {
-                    spec.text = hex_string(&bytes, true);
-                    spec.hex = true;
-                }
-                Pane::Text => {
-                    spec.text = v.codec().decode_to_string(&bytes);
-                    spec.hex = false;
-                }
-            }
-        }
+        self.view().ed.prefill_search(&mut spec);
         if self.find_dlg.is_invalid() {
             let me = self as *mut App;
             if let Some(h) = dialogs::find::create(self.hwnd, me, &spec) {
@@ -924,17 +886,9 @@ impl App {
         }
     }
 
-    fn pattern(&mut self, spec: &SearchSpec) -> std::result::Result<Pattern, String> {
-        if spec.hex {
-            search::parse_hex(&spec.text)
-        } else {
-            search::text_pattern(self.view().codec(), &spec.text, spec.match_case)
-        }
-    }
-
     fn start_search(&mut self, spec: SearchSpec, forward: bool) {
         let owner = if self.find_dlg.is_invalid() { self.hwnd } else { self.find_dlg };
-        let pat = match self.pattern(&spec) {
+        let pat = match spec.pattern(self.view().codec()) {
             Ok(p) => p,
             Err(e) => {
                 error_box(owner, &e);
@@ -945,42 +899,35 @@ impl App {
         self.last_search = Some(spec);
 
         let v = self.view();
-        let (s, e) = v.selection();
-        let start = match (forward, e > s) {
-            (true, true) => s + 1,
-            (false, true) => s,
-            _ => v.caret(),
-        };
-        let snap = v.doc.snapshot();
+        let start = v.ed.search_start(forward);
+        let snap = v.ed.doc.snapshot();
 
         self.search_gen = (self.search_gen + 1) & (usize::MAX >> 8);
         let generation = self.search_gen;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
         let hwnd = self.hwnd.0 as isize;
-        let thread = std::thread::spawn(move || {
-            let post = |msg: u32, wp: usize, lp: isize| unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(wp), LPARAM(lp)) };
-            let mut last = u32::MAX;
-            let outcome = search::run(&snap, &pat, start, forward, &stop, |p| {
-                if p != last {
-                    last = p;
-                    let _ = post(WM_SEARCH_PROGRESS, (generation << 8) | p.min(100) as usize, 0);
+        let post = move |msg: u32, wp: usize, lp: isize| unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(wp), LPARAM(lp)) };
+        let running = search::spawn(
+            snap,
+            pat,
+            start,
+            forward,
+            move |p| {
+                let _ = post(WM_SEARCH_PROGRESS, (generation << 8) | p as usize, 0);
+            },
+            move |outcome| {
+                let b = Box::into_raw(Box::new(outcome));
+                if post(WM_SEARCH_DONE, generation, b as isize).is_err() {
+                    drop(unsafe { Box::from_raw(b) });
                 }
-            });
-            drop(snap); // release the file before the UI hears about it
-            let b = Box::into_raw(Box::new(outcome));
-            if post(WM_SEARCH_DONE, generation, b as isize).is_err() {
-                drop(unsafe { Box::from_raw(b) });
-            }
-        });
-        self.search = Some(RunningSearch { cancel, thread });
+            },
+        );
+        self.search = Some(running);
         self.set_status("Searching...");
     }
 
     fn cancel_search(&mut self) {
         if let Some(s) = self.search.take() {
-            s.cancel.store(true, Ordering::Relaxed);
-            let _ = s.thread.join();
+            s.cancel();
             // Ignore messages the cancelled search already posted.
             self.search_gen = (self.search_gen + 1) & (usize::MAX >> 8);
         }
@@ -988,14 +935,14 @@ impl App {
 
     fn on_search_done(&mut self, outcome: search::Outcome) {
         if let Some(s) = self.search.take() {
-            let _ = s.thread.join();
+            s.join();
         }
         if outcome.cancelled {
             self.set_status("Search cancelled");
             return;
         }
         match outcome.found {
-            Some((pos, len)) if pos + len <= self.view().doc.len() => {
+            Some((pos, len)) if pos + len <= self.view().ed.doc.len() => {
                 self.view().select(pos, pos + len);
                 let wrapped = if outcome.wrapped { " (wrapped around)" } else { "" };
                 self.set_status(&format!("Found at 0x{pos:X}{wrapped}"));
@@ -1007,14 +954,5 @@ impl App {
                 }
             }
         }
-    }
-}
-
-fn describe_io_error(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(5) => "Access is denied. You may need administrator rights, or the file is read-only.".into(),
-        Some(32) => "The file is in use by another program.".into(),
-        Some(112) => "There isn't enough space on the disk.".into(),
-        _ => e.to_string(),
     }
 }

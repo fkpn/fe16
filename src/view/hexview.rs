@@ -2,12 +2,13 @@
 
 use super::layout::{offset_digits, Layout};
 use super::render::{color, rect, Gfx};
-use crate::doc::{Document, GroupMode};
+use crate::doc::Document;
+use crate::editor::{Editor, Move};
 use crate::encoding::Codec;
 use crate::ids::*;
 use crate::settings::Settings;
 use crate::theme::{self, Palette};
-use crate::util::{hex_string, hiword, loword, lparam_xy, parse_hex_bytes, wide};
+use crate::util::{hiword, loword, lparam_xy, wide};
 use std::fmt::Write as _;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -31,20 +32,16 @@ const TIMER_SCROLL: usize = 2;
 const SCROLL_LIMIT: u64 = 1 << 30;
 const WM_DPICHANGED_AFTERPARENT: u32 = 0x02E3;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Pane {
-    Hex,
-    Text,
-}
+use crate::editor::Pane;
 
 pub struct HexView {
     hwnd: HWND,
     parent: HWND,
-    pub doc: Document,
+    /// The document, caret, selection and modes.
+    pub ed: Editor,
     gfx: Gfx,
     opts: Settings,
     font_family: String,
-    codec: Codec,
     palette: Palette,
     dpi: u32,
     client_w: i32,
@@ -53,11 +50,6 @@ pub struct HexView {
 
     top_row: u64,
     x_scroll: usize,
-    caret: u64,
-    anchor: u64,
-    nibble: u8,
-    pane: Pane,
-    insert_mode: bool,
     caret_on: bool,
     focused: bool,
     dragging: bool,
@@ -101,11 +93,10 @@ impl HexView {
         let view = Box::new(HexView {
             hwnd: HWND::default(),
             parent,
-            doc: Document::new_empty(),
+            ed: Editor::new(Document::new_empty(), Codec::new(settings.encoding), settings.insert_mode),
             gfx,
             opts: settings.clone(),
             font_family: String::new(),
-            codec: Codec::new(settings.encoding),
             palette: theme::palette(dark),
             dpi: 96,
             client_w: 0,
@@ -113,11 +104,6 @@ impl HexView {
             layout: Layout::new(16, 1, 8, true),
             top_row: 0,
             x_scroll: 0,
-            caret: 0,
-            anchor: 0,
-            nibble: 0,
-            pane: Pane::Hex,
-            insert_mode: settings.insert_mode,
             caret_on: true,
             focused: false,
             dragging: false,
@@ -168,28 +154,24 @@ impl HexView {
     // ----- State for the app -------------------------------------------------
 
     pub fn caret(&self) -> u64 {
-        self.caret
+        self.ed.caret
     }
 
     /// Selected range as [start, end).
     pub fn selection(&self) -> (u64, u64) {
-        (self.anchor.min(self.caret), self.anchor.max(self.caret))
+        self.ed.selection()
     }
 
     pub fn has_selection(&self) -> bool {
-        self.anchor != self.caret
-    }
-
-    pub fn pane(&self) -> Pane {
-        self.pane
+        self.ed.has_selection()
     }
 
     pub fn insert_mode(&self) -> bool {
-        self.insert_mode
+        self.ed.insert_mode
     }
 
     pub fn codec(&self) -> &Codec {
-        &self.codec
+        &self.ed.codec
     }
 
     pub fn font_family(&self) -> &str {
@@ -201,10 +183,7 @@ impl HexView {
     }
 
     pub fn set_document(&mut self, doc: Document) {
-        self.doc = doc;
-        self.caret = 0;
-        self.anchor = 0;
-        self.nibble = 0;
+        self.ed.set_document(doc);
         self.top_row = 0;
         self.x_scroll = 0;
         self.relayout();
@@ -213,8 +192,7 @@ impl HexView {
 
     /// Call after saving: contents are unchanged but "modified" marks are gone.
     pub fn refresh(&mut self) {
-        self.caret = self.caret.min(self.doc.len());
-        self.anchor = self.anchor.min(self.doc.len());
+        self.ed.clamp();
         self.relayout();
         self.changed();
     }
@@ -228,9 +206,9 @@ impl HexView {
 
     pub fn apply_settings(&mut self, s: &Settings) {
         self.opts = s.clone();
-        self.codec = Codec::new(s.encoding);
+        self.ed.codec = Codec::new(s.encoding);
         if !s.show_text {
-            self.pane = Pane::Hex;
+            self.ed.pane = Pane::Hex;
         }
         self.update_font();
         self.relayout();
@@ -255,27 +233,20 @@ impl HexView {
     // ----- Commands ------------------------------------------------------------
 
     pub fn toggle_insert_mode(&mut self) {
-        self.insert_mode = !self.insert_mode;
-        self.nibble = 0;
+        self.ed.toggle_insert_mode();
         self.changed();
     }
 
     pub fn select_all(&mut self) {
-        self.anchor = 0;
-        self.caret = self.doc.len();
-        self.nibble = 0;
+        self.ed.select_all();
         self.changed();
     }
 
     /// Selects [start, end) and scrolls it into view.
     pub fn select(&mut self, start: u64, end: u64) {
-        let len = self.doc.len();
-        self.anchor = start.min(len);
-        self.caret = end.min(len);
-        self.nibble = 0;
-        self.doc.break_coalescing();
-        self.scroll_into_view(self.anchor, true);
-        self.scroll_into_view(self.caret.saturating_sub(1).max(self.anchor), false);
+        self.ed.select(start, end);
+        self.scroll_into_view(self.ed.anchor, true);
+        self.scroll_into_view(self.ed.caret.saturating_sub(1).max(self.ed.anchor), false);
         self.changed();
     }
 
@@ -284,159 +255,56 @@ impl HexView {
     }
 
     pub fn undo(&mut self) {
-        if let Some(p) = self.doc.undo() {
-            self.after_edit(p);
+        if self.ed.undo() {
+            self.after_edit();
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(p) = self.doc.redo() {
-            self.after_edit(p);
+        if self.ed.redo() {
+            self.after_edit();
         }
     }
 
     pub fn delete(&mut self) {
-        if self.has_selection() {
-            self.delete_selection(GroupMode::New);
-        } else if self.caret < self.doc.len() {
-            self.doc.edit(self.caret, 1, &[], GroupMode::New);
-            self.after_edit(self.caret);
+        if self.ed.can_delete() {
+            self.ed.delete();
+            self.after_edit();
         }
     }
 
     /// The selection as raw bytes plus the text to put on the clipboard:
     /// hex digits from the hex pane, decoded text from the text pane.
     pub fn copy_data(&self, limit: u64) -> std::result::Result<Option<(Vec<u8>, String)>, u64> {
-        let (s, e) = self.selection();
-        if s == e {
-            return Ok(None);
-        }
-        if e - s > limit {
-            return Err(e - s);
-        }
-        let bytes = self.doc.read_vec(s, e - s);
-        let text = match self.pane {
-            Pane::Hex => hex_string(&bytes, self.opts.uppercase),
-            Pane::Text => self.codec.decode_to_string(&bytes),
-        };
-        Ok(Some((bytes, text)))
+        self.ed.copy_data(limit, self.opts.uppercase)
     }
 
     pub fn cut(&mut self) {
-        if self.has_selection() {
-            self.delete_selection(GroupMode::New);
+        if self.ed.has_selection() {
+            self.ed.cut();
+            self.after_edit();
         }
     }
 
     /// Pastes bytes: replaces the selection, or inserts/overwrites at the caret.
     pub fn paste_bytes(&mut self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        let n = data.len() as u64;
-        let pos = if self.has_selection() {
-            let (s, e) = self.selection();
-            self.doc.edit(s, e - s, data, GroupMode::New);
-            s
-        } else if self.insert_mode {
-            self.doc.edit(self.caret, 0, data, GroupMode::New);
-            self.caret
-        } else {
-            let over = n.min(self.doc.len() - self.caret);
-            self.doc.edit(self.caret, over, data, GroupMode::New);
-            self.caret
-        };
-        self.after_edit(pos + n);
+        self.ed.paste_bytes(data);
+        self.after_edit();
     }
 
     /// Pastes clipboard text: hex digits in the hex pane, encoded text otherwise.
     /// Returns false if the text can't be represented in the current encoding.
     pub fn paste_text(&mut self, s: &str) -> bool {
-        let bytes = match self.pane {
-            Pane::Hex => parse_hex_bytes(s).or_else(|| self.codec.encode(s)),
-            Pane::Text => self.codec.encode(s),
-        };
-        match bytes {
-            Some(b) => {
-                self.paste_bytes(&b);
-                true
-            }
-            None => false,
-        }
+        let ok = self.ed.paste_text(s);
+        self.after_edit();
+        ok
     }
 
-    // ----- Editing internals ------------------------------------------------------
-
-    fn delete_selection(&mut self, mode: GroupMode) {
-        let (s, e) = self.selection();
-        self.doc.edit(s, e - s, &[], mode);
-        self.after_edit(s);
-    }
-
-    fn after_edit(&mut self, caret: u64) {
-        self.caret = caret.min(self.doc.len());
-        self.anchor = self.caret;
-        self.nibble = 0;
+    /// Updates the view after the document or caret changed.
+    fn after_edit(&mut self) {
         self.relayout();
-        self.scroll_into_view(self.caret, false);
+        self.scroll_into_view(self.ed.caret, false);
         self.changed();
-    }
-
-    /// Prepares for typing: replaces or collapses the selection.
-    fn begin_typing(&mut self) {
-        if self.has_selection() {
-            let (s, _) = self.selection();
-            if self.insert_mode {
-                self.doc.break_coalescing();
-                self.delete_selection(GroupMode::Typing);
-            } else {
-                self.caret = s;
-                self.anchor = s;
-                self.nibble = 0;
-            }
-        }
-    }
-
-    fn type_hex_digit(&mut self, d: u8) {
-        self.begin_typing();
-        let pos = self.caret;
-        let len = self.doc.len();
-        if self.nibble == 0 {
-            if self.insert_mode || pos >= len {
-                self.doc.edit(pos, 0, &[d << 4], GroupMode::Typing);
-            } else {
-                let b = self.doc.byte_at(pos).unwrap_or(0);
-                self.doc.edit(pos, 1, &[(d << 4) | (b & 0x0F)], GroupMode::Typing);
-            }
-            self.nibble = 1;
-            self.caret = pos;
-        } else {
-            let b = self.doc.byte_at(pos).unwrap_or(0);
-            self.doc.edit(pos, 1, &[(b & 0xF0) | d], GroupMode::Typing);
-            self.nibble = 0;
-            self.caret = pos + 1;
-        }
-        self.anchor = self.caret;
-        let nib = self.nibble;
-        self.relayout();
-        self.scroll_into_view(self.caret, false);
-        self.nibble = nib;
-        self.changed();
-    }
-
-    fn type_text(&mut self, s: &str) {
-        let Some(bytes) = self.codec.encode(s) else {
-            unsafe {
-                let _ = MessageBeep(MB_OK);
-            }
-            return;
-        };
-        self.begin_typing();
-        let pos = self.caret;
-        let n = bytes.len() as u64;
-        let del = if self.insert_mode { 0 } else { n.min(self.doc.len() - pos) };
-        self.doc.edit(pos, del, &bytes, GroupMode::Typing);
-        self.after_edit(pos + n);
     }
 
     // ----- Geometry ----------------------------------------------------------------
@@ -454,7 +322,7 @@ impl HexView {
     }
 
     fn total_rows(&self) -> u64 {
-        self.doc.len() / self.bpr() + 1
+        self.ed.doc.len() / self.bpr() + 1
     }
 
     fn visible_rows(&self) -> u64 {
@@ -470,7 +338,7 @@ impl HexView {
     }
 
     fn relayout(&mut self) {
-        let digits = offset_digits(self.doc.len(), self.opts.hex_offsets);
+        let digits = offset_digits(self.ed.doc.len(), self.opts.hex_offsets);
         let group = self.opts.group_size as usize;
         self.layout = if self.opts.bytes_per_row == 0 {
             Layout::auto(self.visible_cols(), group, digits, self.opts.show_text)
@@ -551,7 +419,7 @@ impl HexView {
             self.scroll_to(top as i64);
         }
         let col = (pos % self.bpr()) as usize;
-        let c = match self.pane {
+        let c = match self.ed.pane {
             Pane::Hex => self.layout.hex_col(col),
             Pane::Text => self.layout.text_col(col),
         };
@@ -574,7 +442,7 @@ impl HexView {
             let (col, nib) = self.layout.hit_hex(c);
             (col, Pane::Hex, nib)
         };
-        let pos = (row * self.bpr() + col as u64).min(self.doc.len());
+        let pos = (row * self.bpr() + col as u64).min(self.ed.doc.len());
         (pos, pane, nib)
     }
 
@@ -614,91 +482,62 @@ impl HexView {
 
     // ----- Input ------------------------------------------------------------------------
 
-    fn move_caret(&mut self, pos: u64, extend: bool) {
-        let pos = pos.min(self.doc.len());
-        self.caret = pos;
-        if !extend {
-            self.anchor = pos;
-        }
-        self.nibble = 0;
-        self.doc.break_coalescing();
-        self.scroll_into_view(pos, false);
-        self.changed();
-    }
-
     fn on_key(&mut self, vk: u16) -> bool {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        let bpr = self.bpr();
-        let len = self.doc.len();
-        let c = self.caret;
-        let (s, e) = self.selection();
-        let collapse = !shift && s != e;
-        match VIRTUAL_KEY(vk) {
-            VK_LEFT => {
-                if collapse {
-                    self.move_caret(s, false);
-                } else if self.nibble == 1 && !shift {
-                    self.nibble = 0;
-                    self.changed();
-                } else {
-                    self.move_caret(c.saturating_sub(1), shift);
-                }
+        let page = self.visible_rows().saturating_sub(1).max(1);
+        let top = self.top_row as i64;
+        let m = match VIRTUAL_KEY(vk) {
+            VK_LEFT => Move::Left,
+            VK_RIGHT => Move::Right,
+            VK_UP if ctrl => {
+                self.scroll_to(top - 1);
+                return true;
             }
-            VK_RIGHT => {
-                if collapse {
-                    self.move_caret(e, false);
-                } else {
-                    self.move_caret(c + 1, shift);
-                }
+            VK_DOWN if ctrl => {
+                self.scroll_to(top + 1);
+                return true;
             }
-            VK_UP if ctrl => self.scroll_to(self.top_row as i64 - 1),
-            VK_DOWN if ctrl => self.scroll_to(self.top_row as i64 + 1),
-            VK_UP => {
-                if c >= bpr {
-                    self.move_caret(c - bpr, shift);
-                } else {
-                    self.move_caret(c, shift);
-                }
+            VK_UP => Move::Up,
+            VK_DOWN => Move::Down,
+            VK_PRIOR => {
+                self.scroll_to(top - page as i64);
+                Move::PageUp(page)
             }
-            VK_DOWN => {
-                let to = if c + bpr <= len { c + bpr } else { c };
-                self.move_caret(to, shift);
+            VK_NEXT => {
+                self.scroll_to(top + page as i64);
+                Move::PageDown(page)
             }
-            VK_PRIOR | VK_NEXT => {
-                let page = self.visible_rows().saturating_sub(1).max(1);
-                let up = VIRTUAL_KEY(vk) == VK_PRIOR;
-                let top = if up { self.top_row as i64 - page as i64 } else { self.top_row as i64 + page as i64 };
-                self.scroll_to(top);
-                let to = if up { c.saturating_sub(page * bpr) } else { (c + page * bpr).min(len) };
-                self.move_caret(to, shift);
-            }
-            VK_HOME => self.move_caret(if ctrl { 0 } else { c - c % bpr }, shift),
-            VK_END => {
-                let to = if ctrl { len } else { (c - c % bpr + bpr - 1).min(len) };
-                self.move_caret(to, shift);
-            }
+            VK_HOME => if ctrl { Move::DocStart } else { Move::RowStart },
+            VK_END => if ctrl { Move::DocEnd } else { Move::RowEnd },
             VK_TAB if self.opts.show_text => {
-                self.pane = if self.pane == Pane::Hex { Pane::Text } else { Pane::Hex };
-                self.nibble = 0;
-                self.scroll_into_view(self.caret, false);
+                self.ed.toggle_pane(true);
+                self.scroll_into_view(self.ed.caret, false);
                 self.changed();
+                return true;
             }
-            VK_INSERT if !shift && !ctrl => self.toggle_insert_mode(),
-            VK_DELETE if !shift && !ctrl => self.delete(),
+            VK_INSERT if !shift && !ctrl => {
+                self.toggle_insert_mode();
+                return true;
+            }
+            VK_DELETE if !shift && !ctrl => {
+                self.delete();
+                return true;
+            }
             VK_BACK if !ctrl => {
-                if self.has_selection() {
-                    self.delete_selection(GroupMode::New);
-                } else if self.insert_mode && c > 0 {
-                    self.doc.edit(c - 1, 1, &[], GroupMode::New);
-                    self.after_edit(c - 1);
-                } else {
-                    self.move_caret(c.saturating_sub(1), false);
-                }
+                self.ed.backspace();
+                self.after_edit();
+                return true;
             }
-            VK_ESCAPE => self.command(ID_SEARCH_CANCEL),
+            VK_ESCAPE => {
+                self.command(ID_SEARCH_CANCEL);
+                return true;
+            }
             _ => return false,
-        }
+        };
+        self.ed.move_caret(m, shift, self.bpr());
+        self.scroll_into_view(self.ed.caret, false);
+        self.changed();
         true
     }
 
@@ -719,17 +558,13 @@ impl HexView {
             }
             String::from_utf16_lossy(&[unit])
         };
-        match self.pane {
-            Pane::Hex => {
-                if let Some(d) = s.chars().next().and_then(|c| c.to_digit(16)) {
-                    self.type_hex_digit(d as u8);
-                } else {
-                    unsafe {
-                        let _ = MessageBeep(MB_OK);
-                    }
-                }
+        let Some(ch) = s.chars().next() else { return };
+        if self.ed.type_char(ch) {
+            self.after_edit();
+        } else {
+            unsafe {
+                let _ = MessageBeep(MB_OK);
             }
-            Pane::Text => self.type_text(&s),
         }
     }
 
@@ -739,15 +574,15 @@ impl HexView {
         }
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let (pos, pane, nib) = self.hit(x, y);
-        self.pane = pane;
-        self.doc.break_coalescing();
+        self.ed.pane = pane;
+        self.ed.doc.break_coalescing();
         if shift {
-            self.caret = if pos >= self.anchor { (pos + 1).min(self.doc.len()) } else { pos };
-            self.nibble = 0;
+            self.ed.caret = if pos >= self.ed.anchor { (pos + 1).min(self.ed.doc.len()) } else { pos };
+            self.ed.nibble = 0;
         } else {
-            self.anchor = pos;
-            self.caret = pos;
-            self.nibble = if pane == Pane::Hex && pos < self.doc.len() { nib } else { 0 };
+            self.ed.anchor = pos;
+            self.ed.caret = pos;
+            self.ed.nibble = if pane == Pane::Hex && pos < self.ed.doc.len() { nib } else { 0 };
             self.drag_origin = pos;
         }
         self.dragging = true;
@@ -761,19 +596,19 @@ impl HexView {
     fn on_mouse_drag(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
         let (pos, _, _) = self.hit(x, y);
-        let len = self.doc.len();
+        let len = self.ed.doc.len();
         let o = self.drag_origin;
         if pos == o {
-            self.anchor = o;
-            self.caret = o;
+            self.ed.anchor = o;
+            self.ed.caret = o;
         } else if pos > o {
-            self.anchor = o;
-            self.caret = (pos + 1).min(len);
-            self.nibble = 0;
+            self.ed.anchor = o;
+            self.ed.caret = (pos + 1).min(len);
+            self.ed.nibble = 0;
         } else {
-            self.anchor = (o + 1).min(len);
-            self.caret = pos;
-            self.nibble = 0;
+            self.ed.anchor = (o + 1).min(len);
+            self.ed.caret = pos;
+            self.ed.nibble = 0;
         }
         let outside = (y as f32) < self.header_h() || y > self.client_h;
         unsafe {
@@ -870,7 +705,7 @@ impl HexView {
         let (mut x, mut y) = lparam_xy(lp);
         if x == -1 && y == -1 {
             // Opened from the keyboard: show it at the caret.
-            let row = (self.caret / self.bpr()).saturating_sub(self.top_row) as f32;
+            let row = (self.ed.caret / self.bpr()).saturating_sub(self.top_row) as f32;
             let mut pt = POINT { x: self.margin() as i32, y: (self.header_h() + (row + 1.0) * self.gfx.line_h) as i32 };
             unsafe {
                 let _ = ClientToScreen(self.hwnd, &mut pt);
@@ -882,7 +717,7 @@ impl HexView {
             (ID_EDIT_CUT, "Cu&t", has_sel),
             (ID_EDIT_COPY, "&Copy", has_sel),
             (ID_EDIT_PASTE, "&Paste", crate::clipboard::has_data()),
-            (ID_EDIT_DELETE, "&Delete", has_sel || self.caret < self.doc.len()),
+            (ID_EDIT_DELETE, "&Delete", has_sel || self.ed.caret < self.ed.doc.len()),
             (0, "", true),
             (ID_EDIT_SELECTALL, "Select &All", true),
             (ID_EDIT_GOTO, "&Go To Offset...", true),
@@ -934,7 +769,7 @@ impl HexView {
         let hh = self.header_h();
         let l = self.layout;
         let bpr = self.bpr();
-        let len = self.doc.len();
+        let len = self.ed.doc.len();
         let upper = self.opts.uppercase;
         let digits: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
         let margin = self.margin();
@@ -967,7 +802,7 @@ impl HexView {
                 draw(&label, 0, hy, &br.header);
             }
             if l.show_text {
-                let enc: Vec<u16> = self.codec.enc.short_name().encode_utf16().collect();
+                let enc: Vec<u16> = self.ed.codec.enc.short_name().encode_utf16().collect();
                 if enc.len() <= l.bpr {
                     draw(&enc, l.text_start, hy, &br.header);
                 }
@@ -989,11 +824,11 @@ impl HexView {
             let want = (back + count + 4).min(len.saturating_sub(block_start)) as usize;
             self.data.resize(want, 0);
             self.mods.resize(want, false);
-            let got = self.doc.read_marked(block_start, &mut self.data, &mut self.mods);
-            self.codec.decode_block(&self.data[..got], block_start, &mut self.text);
+            let got = self.ed.doc.read_marked(block_start, &mut self.data, &mut self.mods);
+            self.ed.codec.decode_block(&self.data[..got], block_start, &mut self.text);
 
             let (s0, s1) = self.selection();
-            let (sel_hex, sel_text) = match (self.focused, self.pane) {
+            let (sel_hex, sel_text) = match (self.focused, self.ed.pane) {
                 (false, _) => (&br.sel_inactive, &br.sel_inactive),
                 (true, Pane::Hex) => (&br.sel, &br.sel_inactive),
                 (true, Pane::Text) => (&br.sel_inactive, &br.sel),
@@ -1093,19 +928,19 @@ impl HexView {
 
             // Caret: a bar (insert) or underline (overwrite) in the active pane, an
             // outline of the byte in the other pane.
-            let row = self.caret / bpr;
+            let row = self.ed.caret / bpr;
             if row >= first && row < last {
                 let y = hh + (row - first) as f32 * lh;
-                let col = (self.caret % bpr) as usize;
+                let col = (self.ed.caret % bpr) as usize;
                 let px = (self.dpi as f32 / 96.0).max(1.0);
                 let hex_x = col_x(l.hex_col(col));
                 let text_x = col_x(l.text_col(col));
-                let (active_x, active_w, other) = match self.pane {
-                    Pane::Hex => (hex_x + self.nibble as f32 * cw, cw, Some((text_x, cw))),
+                let (active_x, active_w, other) = match self.ed.pane {
+                    Pane::Hex => (hex_x + self.ed.nibble as f32 * cw, cw, Some((text_x, cw))),
                     Pane::Text => (text_x, cw, Some((hex_x, 2.0 * cw))),
                 };
                 if self.focused && self.caret_on {
-                    let r = if self.insert_mode {
+                    let r = if self.ed.insert_mode {
                         rect(active_x - px, y, active_x + px, y + lh)
                     } else {
                         rect(active_x, y + lh - 2.0 * px, active_x + active_w, y + lh)

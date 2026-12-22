@@ -2,17 +2,16 @@
 #![windows_subsystem = "windows"]
 
 mod app;
-mod clipboard;
 mod dialogs;
-mod doc;
-mod encoding;
 mod filedlg;
 mod ids;
-mod search;
-mod settings;
 mod theme;
+#[path = "winutil.rs"]
 mod util;
 mod view;
+
+// The editing core lives in the library crate, shared with the console version.
+use fe16::{clipboard, doc, editor, encoding, search, settings};
 
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 

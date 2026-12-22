@@ -1,5 +1,5 @@
 pub mod hexview;
-pub mod layout;
 pub mod render;
 
-pub use hexview::{HexView, Pane, WM_VIEW_CHANGED};
+pub use fe16::layout;
+pub use hexview::{HexView, WM_VIEW_CHANGED};

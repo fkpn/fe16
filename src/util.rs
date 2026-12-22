@@ -1,51 +1,4 @@
-//! Small Win32 helpers.
-
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::UI::WindowsAndMessaging::*;
-
-pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// MAKEINTRESOURCE
-pub fn res_id(id: u16) -> PCWSTR {
-    PCWSTR(id as usize as *const u16)
-}
-
-pub fn loword(v: usize) -> u16 {
-    (v & 0xFFFF) as u16
-}
-
-pub fn hiword(v: usize) -> u16 {
-    ((v >> 16) & 0xFFFF) as u16
-}
-
-/// GET_X_LPARAM / GET_Y_LPARAM
-pub fn lparam_xy(lp: LPARAM) -> (i32, i32) {
-    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
-}
-
-pub fn scale(v: i32, dpi: u32) -> i32 {
-    (v as i64 * dpi as i64 / 96) as i32
-}
-
-pub fn msg_box(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), w!("Fe16"), style) }
-}
-
-pub fn error_box(owner: HWND, text: &str) {
-    msg_box(owner, text, MB_OK | MB_ICONERROR);
-}
-
-pub fn window_text(h: HWND) -> String {
-    unsafe {
-        let n = GetWindowTextLengthW(h).max(0) as usize;
-        let mut buf = vec![0u16; n + 1];
-        let got = GetWindowTextW(h, &mut buf).max(0) as usize;
-        String::from_utf16_lossy(&buf[..got])
-    }
-}
+//! Formatting and parsing helpers shared by both front ends.
 
 /// 1234567 -> "1,234,567"
 pub fn thousands(n: u64) -> String {
@@ -93,6 +46,45 @@ pub fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
     Some(digits.chunks(2).map(|p| (p[0] << 4) | p[1]).collect())
 }
 
+/// Parses a Go To offset: "1A2B", "0x1A2B", "1a2bh", "+100" (relative) or "-0x10".
+/// The result is clamped to the file size.
+pub fn parse_offset(text: &str, hex_default: bool, len: u64, caret: u64) -> Result<u64, String> {
+    let t = text.trim().replace(['_', ' ', ','], "");
+    if t.is_empty() {
+        return Err("Enter an offset.".into());
+    }
+    let (sign, rest) = match t.chars().next() {
+        Some('+') => (1i8, &t[1..]),
+        Some('-') => (-1i8, &t[1..]),
+        _ => (0i8, &t[..]),
+    };
+    let (digits, hex) = if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        (r, true)
+    } else if let Some(r) = rest.strip_suffix('h').or_else(|| rest.strip_suffix('H')) {
+        (r, true)
+    } else {
+        (rest, hex_default)
+    };
+    let v = u64::from_str_radix(digits, if hex { 16 } else { 10 })
+        .map_err(|_| format!("\"{}\" isn't a valid {} number.", text.trim(), if hex { "hexadecimal" } else { "decimal" }))?;
+    let pos = match sign {
+        1 => caret.saturating_add(v),
+        -1 => caret.saturating_sub(v),
+        _ => v,
+    };
+    Ok(pos.min(len))
+}
+
+/// A friendlier message for the file errors people actually run into.
+pub fn describe_io_error(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(5) => "Access is denied. You may need administrator rights, or the file is read-only.".into(),
+        Some(32) => "The file is in use by another program.".into(),
+        Some(112) => "There isn't enough space on the disk.".into(),
+        _ => e.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +97,17 @@ mod tests {
         assert_eq!(parse_hex_bytes("de AD 0x01,02"), Some(vec![0xde, 0xad, 1, 2]));
         assert_eq!(parse_hex_bytes("abc"), None);
         assert_eq!(parse_hex_bytes("hello"), None);
+    }
+
+    #[test]
+    fn offsets() {
+        assert_eq!(parse_offset("1A", true, 1000, 0), Ok(26));
+        assert_eq!(parse_offset("26", false, 1000, 0), Ok(26));
+        assert_eq!(parse_offset("0x1A", false, 1000, 0), Ok(26));
+        assert_eq!(parse_offset("1Ah", false, 1000, 0), Ok(26));
+        assert_eq!(parse_offset("+10", false, 1000, 5), Ok(15));
+        assert_eq!(parse_offset("-10", false, 1000, 5), Ok(0));
+        assert_eq!(parse_offset("FFFFFF", true, 1000, 0), Ok(1000));
+        assert!(parse_offset("xyz", true, 1000, 0).is_err());
     }
 }

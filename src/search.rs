@@ -3,8 +3,74 @@
 use crate::doc::Snapshot;
 use crate::encoding::Codec;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 const CHUNK: usize = 4 << 20;
+
+/// What the user asked to find.
+#[derive(Clone, Debug, Default)]
+pub struct SearchSpec {
+    pub text: String,
+    pub hex: bool,
+    pub match_case: bool,
+}
+
+impl SearchSpec {
+    pub fn pattern(&self, codec: &Codec) -> Result<Pattern, String> {
+        if self.hex {
+            parse_hex(&self.text)
+        } else {
+            text_pattern(codec, &self.text, self.match_case)
+        }
+    }
+}
+
+/// A search running on a background thread.
+pub struct Running {
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Running {
+    /// Stops the search and waits for its thread. `done` may already have been called.
+    pub fn cancel(self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let _ = self.thread.join();
+    }
+
+    /// Waits for the thread of a search that has reported it is done.
+    pub fn join(self) {
+        let _ = self.thread.join();
+    }
+}
+
+/// Runs a search on a background thread. `progress` gets each new percentage; `done`
+/// gets the outcome after the snapshot has been dropped, so the file is no longer held.
+pub fn spawn(
+    snap: Snapshot,
+    pat: Pattern,
+    start: u64,
+    forward: bool,
+    mut progress: impl FnMut(u32) + Send + 'static,
+    done: impl FnOnce(Outcome) + Send + 'static,
+) -> Running {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let thread = std::thread::spawn(move || {
+        let mut last = u32::MAX;
+        let outcome = run(&snap, &pat, start, forward, &stop, |p| {
+            let p = p.min(100);
+            if p != last {
+                last = p;
+                progress(p);
+            }
+        });
+        drop(snap);
+        done(outcome);
+    });
+    Running { cancel, thread }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatByte {
